@@ -1,12 +1,21 @@
 """
 NEB HUNT — adaptive (hot giant + earth/super-earth), batched, MES-corrected.
 
-Fixes after Silas review:
-  - detrend_and_bls: np.minimum(y, 5*mad) — dips preserved (np.clip was cutting them)
-  - BLS uses dy = 1.4826 * mad — MES matches the contract scale (was ~1.5x inflated)
-  - ES_MIN_MES = 7.1 (contract)
-  - sky.json re-downloaded on each run
-  - legacy bls_cache entries without mes_v2 are recomputed once
+Fixes:
+  Silas review:
+    - detrend_and_bls: np.minimum(y, 5*mad) — dips preserved (np.clip cut them)
+    - BLS uses dy = 1.4826 * mad — MES matches contract scale (was ~1.5x inflated)
+    - ES_MIN_MES = 7.1 (contract)
+    - sky.json re-downloaded on each run
+    - legacy bls_cache entries without mes_v2 are recomputed once
+  HG validator-mirror (0.9):
+    - depth > 5% rejected (EB)
+    - Rp > 15 R_E rejected (brown dwarf / star)
+    - W UMa: P < 1.2d + depth > 1% rejected (contact binary)
+    - PSF ratio >= 0.5 or multi-sector consistency required before submit
+    - odd-even sigma <= 2.5 required before submit
+  Pending:
+    - final disagree -> skip (was retrying and burning gas)
 """
 import os, re, sys, json, time, glob, math, subprocess
 import requests
@@ -54,7 +63,18 @@ HG_DEPTH_MAX_PPM = float(os.environ.get("HG_DEPTH_MAX_PPM", "100000"))
 HG_PERIOD_MIN_D = float(os.environ.get("HG_PERIOD_MIN_D", "0.7"))
 HG_PERIOD_MAX_D = float(os.environ.get("HG_PERIOD_MAX_D", "15.0"))
 
-ES_MIN_MES = float(os.environ.get("ES_MIN_MES", "7.1"))  # FIX: contract scale
+# HG hard filters (mirror validator 0.9)
+HG_MAX_DEPTH_PPM = float(os.environ.get("HG_MAX_DEPTH_PPM", "50000"))
+HG_MAX_RP_RE = float(os.environ.get("HG_MAX_RP_RE", "15.0"))
+HG_WUMA_PERIOD_MAX_D = float(os.environ.get("HG_WUMA_PERIOD_MAX_D", "1.2"))
+HG_WUMA_MIN_DEPTH_PPM = float(os.environ.get("HG_WUMA_MIN_DEPTH_PPM", "10000"))
+HG_PSF_RATIO_MIN = float(os.environ.get("HG_PSF_RATIO_MIN", "0.5"))
+HG_ODD_EVEN_MAX_SIGMA = float(os.environ.get("HG_ODD_EVEN_MAX_SIGMA", "2.5"))
+HG_MS_DEPTH_TOL = float(os.environ.get("HG_MS_DEPTH_TOL", "2.0"))
+HG_MS_PSF_MIN = float(os.environ.get("HG_MS_PSF_MIN", "0.3"))
+HG_MS_PERIOD_TOL = float(os.environ.get("HG_MS_PERIOD_TOL", "0.05"))
+
+ES_MIN_MES = float(os.environ.get("ES_MIN_MES", "7.1"))
 ES_MIN_TRANSITS = int(os.environ.get("ES_MIN_TRANSITS", "3"))
 ES_RP_MIN_RE = float(os.environ.get("ES_RP_MIN_RE", "0.5"))
 ES_RP_MAX_RE = float(os.environ.get("ES_RP_MAX_RE", "4.0"))
@@ -78,7 +98,7 @@ LOCAL_BINS = 201
 R_SUN_KM = 696340.0
 R_EARTH_KM = 6371.0
 RSUN_OVER_REARTH = R_SUN_KM / R_EARTH_KM
-MAD_TO_SIGMA = 1.4826  # FIX: MAD -> sigma for BLS dy
+MAD_TO_SIGMA = 1.4826
 
 
 def log(msg):
@@ -105,7 +125,6 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
-# FIX: always re-download sky.json
 def ensure_sky():
     try:
         r = requests.get("https://neuralenginebyte.org/science/sky.json", timeout=60)
@@ -183,7 +202,6 @@ def get_star_radius(tic, star_cache):
 
 
 def prepopulate_star_cache(bls_cache, star_cache):
-    """Fetch stellar radii one-by-one (MAST rejects ID lists)."""
     if not HAVE_ASTROQUERY:
         log("[star-prepopulate] astroquery not available, skipping")
         return
@@ -300,7 +318,6 @@ def detrend_and_bls(time, flux, min_transits=3):
         mad = float(np.std(y))
     if mad < 1e-9:
         return None
-    # FIX (Silas): clip only upward; dips preserved
     y = np.minimum(y, 5.0 * mad)
     t_span = float(time[-1] - time[0])
     max_period = min(20.0, t_span / max(min_transits, 2))
@@ -312,7 +329,6 @@ def detrend_and_bls(time, flux, min_transits=3):
     if len(durations) == 0:
         durations = np.array([0.01])
     try:
-        # FIX (Silas): MAD -> sigma via 1.4826
         bls = BoxLeastSquares(time, y, dy=np.full_like(y, MAD_TO_SIGMA * mad))
         res = bls.power(periods, durations)
         idx = int(np.argmax(res.power))
@@ -362,7 +378,6 @@ def multi_sector_bls(paths, min_transits=3):
     if len(durations) == 0:
         return None
     try:
-        # FIX (Silas): MAD -> sigma in multi-sector too
         bls = BoxLeastSquares(t, y, dy=np.full_like(y, MAD_TO_SIGMA * mad))
         res = bls.power(periods, durations)
         idx = int(np.argmax(res.power))
@@ -378,6 +393,43 @@ def multi_sector_bls(paths, min_transits=3):
                 "mes": mes, "transits": transits, "n_sectors": len(all_t)}
     except Exception:
         return None
+
+
+def multi_sector_consistency(gaia, target_period, target_depth, target_dest):
+    """Mirror validator 0.9: dip must repeat in another sector with consistent
+    period + depth AND non-zero PSF depth (validator: 'in both fluxes')."""
+    other_files = [f for f in glob.glob(os.path.join(TGLC_DIR, "s*", "cam*-ccd*", f"{gaia}.fits"))
+                   if os.path.abspath(f) != os.path.abspath(target_dest)]
+    if not other_files:
+        return {"ok": False, "reason": "no_other_sectors"}
+    consistent = []
+    for f in other_files:
+        res = read_tglc_full(f)
+        if not res:
+            continue
+        _tic, sec2, _c2, _cc2, t2, f_aper2, f_psf2 = res
+        bls2 = detrend_and_bls(t2, f_aper2, min_transits=3)
+        if not bls2:
+            continue
+        _t2, _y2, _m2, p2, d2, depth2, mes2, transits2 = bls2
+        if target_period > 0 and abs(p2 - target_period) / target_period > HG_MS_PERIOD_TOL:
+            continue
+        if mes2 < HG_MIN_MES or transits2 < HG_MIN_TRANSITS:
+            continue
+        if target_depth > 0:
+            if depth2 < target_depth / HG_MS_DEPTH_TOL or depth2 > target_depth * HG_MS_DEPTH_TOL:
+                continue
+        psf_d2 = psf_depth_ratio(t2, f_aper2, f_psf2, p2, d2)
+        if psf_d2 is None or psf_d2 < HG_MS_PSF_MIN:
+            continue
+        consistent.append({"sector": sec2, "period": p2, "depth": depth2,
+                           "mes": mes2, "psf_d": psf_d2})
+    if not consistent:
+        return {"ok": False, "reason": "inconsistent_or_no_psf"}
+    best = min(consistent, key=lambda c: abs(c["period"] - target_period))
+    return {"ok": True, "sector": best["sector"], "period": best["period"],
+            "depth": best["depth"], "mes": best["mes"], "psf_d": best["psf_d"],
+            "n_consistent": len(consistent)}
 
 
 # ================= Phase / vetting =================
@@ -614,7 +666,13 @@ def submit_candidate(tic, gaia, sector, cam, ccd, period, mes, transits, seen, l
                             "period": period, "mes": mes, "transits": transits,
                             "rc": p.returncode, "verdict": verdict})
         time.sleep(SUBMIT_SLEEP)
-        return "ok" if verdict == "agree" else "retry"
+        if verdict == "agree":
+            return "ok"
+        if verdict == "disagree":
+            # final verdict — no point retrying (was burning gas)
+            return "skip"
+        # transient / unknown — retry is meaningful
+        return "retry"
     except Exception as e:
         log(f"[submit] exception TIC {tic}: {e}")
         return "retry"
@@ -646,7 +704,7 @@ def process_pending(pending, seen, log_entries):
             continue
         status = submit_candidate(item["tic"], item["gaia"], item["sector"], item["cam"], item["ccd"],
                                   item["period"], item.get("mes", 0.0), item.get("transits", 0), seen, log_entries)
-        if status == "ok":
+        if status in ("ok", "skip"):
             seen.add(tic)
         elif status == "retry":
             attempts = int(item.get("attempts", 0)) + 1
@@ -753,7 +811,6 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
     bls_key = f"{tic}|{sector_hdr}|{cam_hdr}|{ccd_hdr}"
     c = bls_cache.get(bls_key, {})
     depth_val = c.get("depth", 0) if isinstance(c, dict) else 0
-    # FIX: cache valid only if mes_v2 (computed with correct dy/clip)
     if (isinstance(c, dict) and c.get("ok")
             and isinstance(depth_val, (int, float)) and not isinstance(depth_val, bool)
             and depth_val > 0 and c.get("mes_v2") is True):
@@ -761,7 +818,6 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
         mes = float(c["mes"]); transits = int(c["transits"]); mad = float(c.get("mad", 0.0))
         time_arr = None; y = None
     else:
-        # Recompute: legacy cache (no mes_v2) had inflated MES and clipped dips
         res_bls = detrend_and_bls(t, f_aper, min_transits=3)
         if not res_bls:
             seen.add(tic_str)
@@ -780,11 +836,26 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
         seen.add(tic_str)
         return None
 
+    # rstar is needed for HG too now (companion size check)
     rstar = None; rp_earth = None
-    if es_basic_ok:
+    if es_basic_ok or hg_ok:
         rstar = get_star_radius(tic, star_cache)
         if rstar is not None and depth > 0:
             rp_earth = rstar * math.sqrt(depth) * RSUN_OVER_REARTH
+
+    # ---- HG hard filters (mirror validator 0.9) ----
+    if hg_ok:
+        if depth_ppm > HG_MAX_DEPTH_PPM:
+            seen.add(tic_str); return None
+        if period < HG_WUMA_PERIOD_MAX_D and depth_ppm > HG_WUMA_MIN_DEPTH_PPM:
+            seen.add(tic_str); return None
+        if rstar is not None and depth > 0:
+            if rp_earth > HG_MAX_RP_RE:
+                seen.add(tic_str); return None
+        else:
+            if depth_ppm > 30000:
+                seen.add(tic_str); return None
+
     es_ok = (es_basic_ok and rstar is not None and rstar <= ES_RSTAR_MAX_RSUN
              and rp_earth is not None and ES_RP_MIN_RE <= rp_earth <= ES_RP_MAX_RE)
     if not hg_ok and not es_ok:
@@ -800,7 +871,8 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
 
     vec = build_784(time_arr, y, period, duration, mad)
     psf_ratio = None; oe_sigma = None
-    if es_ok:
+    # compute for HG too (was ES-only before)
+    if es_ok or hg_ok:
         psf_ratio = psf_depth_ratio(t, f_aper, f_psf, period, duration)
         oe_sigma = odd_even_sigma(time_arr, y, period, duration)
 
@@ -836,15 +908,39 @@ def apply_kep1(cand, out, seen, log_entries, pending):
     info = cand["info"]; period = cand["period"]; depth_ppm = cand["depth_ppm"]
     mes = cand["mes"]; transits = cand["transits"]; rstar = cand["rstar"]
     rp_earth = cand["rp_earth"]; psf_ratio = cand["psf_ratio"]; oe_sigma = cand["oe_sigma"]
+    depth = cand["depth"]
 
     if cand["hg_ok"] and label == 1:
-        log(f"[hg] TIC {tic} P={period:.4f} depth={depth_ppm:.0f}ppm MES={mes:.1f} Rp={rp_earth} R_E -> submit")
+        psf_ok = psf_ratio is not None and psf_ratio >= HG_PSF_RATIO_MIN
+        oe_ok = oe_sigma is None or oe_sigma <= HG_ODD_EVEN_MAX_SIGMA
+        ms_confirmed = False
+
+        if not psf_ok:
+            ms = multi_sector_consistency(info["gaia"], period, depth, cand["dest"])
+            if ms["ok"]:
+                log(f"[hg-ms] TIC {tic} multi-sector consistent "
+                    f"(n={ms['n_consistent']}, sec={ms['sector']}, psf_d={ms['psf_d']:.2f})")
+                psf_ok = True
+                ms_confirmed = True
+            else:
+                log(f"[hg-skip] TIC {tic} multi-sector failed: {ms['reason']}")
+
+        if not (psf_ok and oe_ok):
+            log(f"[hg-skip] TIC {tic} PSF={psf_ratio} OE={oe_sigma} failed")
+            seen.add(tic_str)
+            return "hg_psf_fail"
+
+        log(f"[hg] TIC {tic} P={period:.4f} depth={depth_ppm:.0f}ppm MES={mes:.1f} "
+            f"Rp={rp_earth} R_E PSF={psf_ratio} OE={oe_sigma} ms={ms_confirmed} -> submit")
         status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"],
                                   cand["ccd"], period, mes, transits, seen, log_entries)
         log_candidate(HG_LOG, {"tic": tic, "period": period, "mes": round(mes, 2),
                                "transits": transits, "depth_ppm": round(depth_ppm, 1),
                                "rstar": rstar, "rp_earth": round(rp_earth, 2) if rp_earth else None,
+                               "psf_ratio": round(psf_ratio, 3) if psf_ratio is not None else None,
+                               "oe_sigma": round(oe_sigma, 2) if oe_sigma is not None else None,
                                "kep1_label": label, "kep1_margin": margin,
+                               "ms_confirmed": ms_confirmed,
                                "submit_status": status, "mode": "hot_giant"})
         if status in ("ok", "skip"):
             seen.add(tic_str)
