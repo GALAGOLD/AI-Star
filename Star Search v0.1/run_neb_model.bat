@@ -1,10 +1,10 @@
 @echo off
 cd /d "%~dp0"
 
-REM --- mode ---
+:: Mode: hot_giant | earth | both
 set NEB_MODE=both
 
-REM --- hot giant ---
+:: Hot giant
 set HG_MIN_MES=7.1
 set HG_MIN_TRANSITS=3
 set HG_DEPTH_MIN_PPM=3000
@@ -12,8 +12,8 @@ set HG_DEPTH_MAX_PPM=100000
 set HG_PERIOD_MIN_D=0.7
 set HG_PERIOD_MAX_D=15.0
 
-REM --- earth / super-earth ---
-set ES_MIN_MES=6.5
+:: Earth/super-earth (FIX: ES_MIN_MES=7.1, as contract)
+set ES_MIN_MES=7.1
 set ES_MIN_TRANSITS=3
 set ES_RP_MIN_RE=0.5
 set ES_RP_MAX_RE=4.0
@@ -24,17 +24,18 @@ set ES_PSF_RATIO_MIN=0.5
 set ES_ODD_EVEN_MAX_SIGMA=2.5
 set ES_DEPTH_HARD_MAX_PPM=50000
 
-REM --- operational ---
+:: Common
 set MAX_FILES_PER_SECTOR=50
 set MAX_SECTORS_PER_RUN=55
 set SUBMIT_SLEEP=3
 set MAX_PENDING_ATTEMPTS=5
 set BATCH_SIZE=25
 set PENDING_COOLDOWN=3600
+set MAST_SLEEP=0.2
 
 :loop
 echo ============================================
-echo NEB LOOP (mode=%NEB_MODE%, batched KEP1)
+echo NEB LOOP (mode: %NEB_MODE%)
 echo ============================================
 python -u neb_hunt.py
 if errorlevel 1 (

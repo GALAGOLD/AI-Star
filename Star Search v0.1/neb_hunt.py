@@ -1,15 +1,12 @@
 """
-NEB HUNT — adaptive (hot giant + earth/super-earth), batched.
-Fixes:
-  - HG-fail falls through to ES using same KEP1 result
-  - run_node batched (25/call) with per-vector fallback
-  - prepopulate_star_cache: individual MAST queries, catalog="Tic"
-  - analyze_tic: safe depth type-check (no crash on corrupted cache)
-  - HG_PERIOD_MIN_D=0.7 skips W UMa binaries
-  - odd_even_sigma aligned to transit-center phase
-  - seen NOT marked on retry; pending_tics prevents re-submit
-  - multi-sector fallback for ES with weak PSF
-  - atomic FITS download (.part + _fits_ok + os.replace)
+NEB HUNT — adaptive (hot giant + earth/super-earth), batched, MES-corrected.
+
+Fixes after Silas review:
+  - detrend_and_bls: np.minimum(y, 5*mad) — dips preserved (np.clip was cutting them)
+  - BLS uses dy = 1.4826 * mad — MES matches the contract scale (was ~1.5x inflated)
+  - ES_MIN_MES = 7.1 (contract)
+  - sky.json re-downloaded on each run
+  - legacy bls_cache entries without mes_v2 are recomputed once
 """
 import os, re, sys, json, time, glob, math, subprocess
 import requests
@@ -57,7 +54,7 @@ HG_DEPTH_MAX_PPM = float(os.environ.get("HG_DEPTH_MAX_PPM", "100000"))
 HG_PERIOD_MIN_D = float(os.environ.get("HG_PERIOD_MIN_D", "0.7"))
 HG_PERIOD_MAX_D = float(os.environ.get("HG_PERIOD_MAX_D", "15.0"))
 
-ES_MIN_MES = float(os.environ.get("ES_MIN_MES", "6.5"))
+ES_MIN_MES = float(os.environ.get("ES_MIN_MES", "7.1"))  # FIX: contract scale
 ES_MIN_TRANSITS = int(os.environ.get("ES_MIN_TRANSITS", "3"))
 ES_RP_MIN_RE = float(os.environ.get("ES_RP_MIN_RE", "0.5"))
 ES_RP_MAX_RE = float(os.environ.get("ES_RP_MAX_RE", "4.0"))
@@ -81,6 +78,7 @@ LOCAL_BINS = 201
 R_SUN_KM = 696340.0
 R_EARTH_KM = 6371.0
 RSUN_OVER_REARTH = R_SUN_KM / R_EARTH_KM
+MAD_TO_SIGMA = 1.4826  # FIX: MAD -> sigma for BLS dy
 
 
 def log(msg):
@@ -107,16 +105,17 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+# FIX: always re-download sky.json
 def ensure_sky():
-    if os.path.exists(SKY_PATH) and os.path.getsize(SKY_PATH) > 0:
-        return
     try:
         r = requests.get("https://neuralenginebyte.org/science/sky.json", timeout=60)
         r.raise_for_status()
+        os.makedirs(DATA_DIR, exist_ok=True)
         with open(SKY_PATH, "wb") as f:
             f.write(r.content)
+        log(f"[sky] downloaded {len(r.content)} bytes")
     except Exception as e:
-        log(f"[sky] {e}")
+        log(f"[sky] download failed: {e} (using cached file if any)")
 
 
 def load_sky_tics():
@@ -301,7 +300,8 @@ def detrend_and_bls(time, flux, min_transits=3):
         mad = float(np.std(y))
     if mad < 1e-9:
         return None
-    y = np.clip(y, -5 * mad, 5 * mad)
+    # FIX (Silas): clip only upward; dips preserved
+    y = np.minimum(y, 5.0 * mad)
     t_span = float(time[-1] - time[0])
     max_period = min(20.0, t_span / max(min_transits, 2))
     if max_period <= 0.3:
@@ -312,13 +312,15 @@ def detrend_and_bls(time, flux, min_transits=3):
     if len(durations) == 0:
         durations = np.array([0.01])
     try:
-        bls = BoxLeastSquares(time, y, dy=np.full_like(y, mad))
+        # FIX (Silas): MAD -> sigma via 1.4826
+        bls = BoxLeastSquares(time, y, dy=np.full_like(y, MAD_TO_SIGMA * mad))
         res = bls.power(periods, durations)
         idx = int(np.argmax(res.power))
         period = float(res.period[idx])
         depth = float(res.depth[idx])
         duration = float(res.duration[idx]) if hasattr(res, "duration") else float(durations[0])
-        mes = float(res.depth_snr[idx]) if hasattr(res, "depth_snr") else float(res.power[idx] / max(mad, 1e-9))
+        mes = (float(res.depth_snr[idx]) if hasattr(res, "depth_snr")
+               else float(res.power[idx] / max(MAD_TO_SIGMA * mad, 1e-9)))
         transits = int(np.floor(t_span / period)) if period > 0 else 0
         if not np.isfinite(period) or period <= 0:
             return None
@@ -360,13 +362,15 @@ def multi_sector_bls(paths, min_transits=3):
     if len(durations) == 0:
         return None
     try:
-        bls = BoxLeastSquares(t, y, dy=np.full_like(y, mad))
+        # FIX (Silas): MAD -> sigma in multi-sector too
+        bls = BoxLeastSquares(t, y, dy=np.full_like(y, MAD_TO_SIGMA * mad))
         res = bls.power(periods, durations)
         idx = int(np.argmax(res.power))
         period = float(res.period[idx])
         depth = float(res.depth[idx])
         duration = float(res.duration[idx]) if hasattr(res, "duration") else float(durations[0])
-        mes = float(res.depth_snr[idx]) if hasattr(res, "depth_snr") else float(res.power[idx] / max(mad, 1e-9))
+        mes = (float(res.depth_snr[idx]) if hasattr(res, "depth_snr")
+               else float(res.power[idx] / max(MAD_TO_SIGMA * mad, 1e-9)))
         transits = int(np.floor(t_span / period)) if period > 0 else 0
         if not np.isfinite(period) or period <= 0:
             return None
@@ -382,10 +386,8 @@ def phase_center(t, y, period):
     phase = (t % period) / period
     nb = 128
     bins = np.clip((phase * nb).astype(int), 0, nb - 1)
-    prof = np.zeros(nb)
-    cnt = np.zeros(nb)
-    np.add.at(prof, bins, y)
-    np.add.at(cnt, bins, 1)
+    prof = np.zeros(nb); cnt = np.zeros(nb)
+    np.add.at(prof, bins, y); np.add.at(cnt, bins, 1)
     prof = np.where(cnt > 0, prof / np.maximum(cnt, 1), 0.0)
     center = (int(np.argmin(np.where(cnt > 0, prof, np.inf))) + 0.5) / nb
     phase_c = ((phase - center + 0.5) % 1.0) - 0.5
@@ -547,7 +549,8 @@ def run_node_batch(vectors, batch_size=None):
             log(f"[batch] chunk {ci + 1}/{n_chunks} failed ({len(outputs)}/{len(chunk)}), retrying individually")
             for v in chunk:
                 single = run_node([v])
-                all_outputs.append(single[0] if (single and len(single) == 1) else {"label": 0, "out0": 0, "out1": 0, "margin": 0})
+                all_outputs.append(single[0] if (single and len(single) == 1)
+                                   else {"label": 0, "out0": 0, "out1": 0, "margin": 0})
         else:
             all_outputs.extend(outputs)
     return all_outputs
@@ -746,23 +749,28 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
                              "gaia": info["gaia"], "path": dest}
     if tic_str in sky_tics or tic_str in seen:
         return None
+
     bls_key = f"{tic}|{sector_hdr}|{cam_hdr}|{ccd_hdr}"
     c = bls_cache.get(bls_key, {})
     depth_val = c.get("depth", 0) if isinstance(c, dict) else 0
+    # FIX: cache valid only if mes_v2 (computed with correct dy/clip)
     if (isinstance(c, dict) and c.get("ok")
             and isinstance(depth_val, (int, float)) and not isinstance(depth_val, bool)
-            and depth_val > 0):
+            and depth_val > 0 and c.get("mes_v2") is True):
         period = float(c["period"]); duration = float(c["duration"]); depth = float(c["depth"])
         mes = float(c["mes"]); transits = int(c["transits"]); mad = float(c.get("mad", 0.0))
         time_arr = None; y = None
     else:
+        # Recompute: legacy cache (no mes_v2) had inflated MES and clipped dips
         res_bls = detrend_and_bls(t, f_aper, min_transits=3)
         if not res_bls:
             seen.add(tic_str)
             return None
         time_arr, y, mad, period, duration, depth, mes, transits = res_bls
         bls_cache[bls_key] = {"ok": True, "period": period, "duration": duration,
-                              "depth": depth, "mes": mes, "transits": transits, "mad": mad}
+                              "depth": depth, "mes": mes, "transits": transits,
+                              "mad": mad, "mes_v2": True}
+
     depth_ppm = depth * 1e6
     hg_ok = (HG_PERIOD_MIN_D <= period <= HG_PERIOD_MAX_D and mes >= HG_MIN_MES
              and transits >= HG_MIN_TRANSITS and HG_DEPTH_MIN_PPM <= depth_ppm <= HG_DEPTH_MAX_PPM)
@@ -771,6 +779,7 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
     if not hg_ok and not es_basic_ok:
         seen.add(tic_str)
         return None
+
     rstar = None; rp_earth = None
     if es_basic_ok:
         rstar = get_star_radius(tic, star_cache)
@@ -781,17 +790,20 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
     if not hg_ok and not es_ok:
         seen.add(tic_str)
         return None
+
     if time_arr is None:
         res2 = detrend_and_bls(t, f_aper, min_transits=3)
         if not res2:
             seen.add(tic_str)
             return None
         time_arr, y, mad, period, duration, depth, mes, transits = res2
+
     vec = build_784(time_arr, y, period, duration, mad)
     psf_ratio = None; oe_sigma = None
     if es_ok:
         psf_ratio = psf_depth_ratio(t, f_aper, f_psf, period, duration)
         oe_sigma = odd_even_sigma(time_arr, y, period, duration)
+
     return {"tic": tic, "tic_str": tic_str, "info": info, "dest": dest,
             "sector": sector_hdr, "cam": cam_hdr, "ccd": ccd_hdr,
             "period": period, "duration": duration, "depth": depth, "depth_ppm": depth_ppm,
@@ -803,13 +815,15 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
 
 
 def build_es_record(cand, status, reasons=None):
-    rec = {"tic": cand["tic"], "period": cand["period"], "mes": round(cand["mes"], 2),
-           "transits": cand["transits"], "depth_ppm": round(cand["depth_ppm"], 1),
+    rec = {"tic": cand["tic"], "period": cand["period"],
+           "mes": round(cand["mes"], 2), "transits": cand["transits"],
+           "depth_ppm": round(cand["depth_ppm"], 1),
            "rstar": round(cand["rstar"], 3) if cand["rstar"] else None,
            "rp_earth": round(cand["rp_earth"], 2) if cand["rp_earth"] else None,
            "psf_ratio": round(cand["psf_ratio"], 3) if cand["psf_ratio"] is not None else None,
            "odd_even_sigma": round(cand["oe_sigma"], 2) if cand["oe_sigma"] is not None else None,
-           "kep1_label": cand.get("kep1_label"), "kep1_margin": cand.get("kep1_margin"), "status": status}
+           "kep1_label": cand.get("kep1_label"), "kep1_margin": cand.get("kep1_margin"),
+           "status": status}
     if reasons:
         rec["reasons"] = reasons
     return rec
@@ -822,31 +836,40 @@ def apply_kep1(cand, out, seen, log_entries, pending):
     info = cand["info"]; period = cand["period"]; depth_ppm = cand["depth_ppm"]
     mes = cand["mes"]; transits = cand["transits"]; rstar = cand["rstar"]
     rp_earth = cand["rp_earth"]; psf_ratio = cand["psf_ratio"]; oe_sigma = cand["oe_sigma"]
+
     if cand["hg_ok"] and label == 1:
-        log(f"[hg] TIC {tic} P={period:.4f} depth={depth_ppm:.0f}ppm MES={mes:.1f} Rp={rp_earth} R_E → submit")
-        status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, mes, transits, seen, log_entries)
-        log_candidate(HG_LOG, {"tic": tic, "period": period, "mes": round(mes, 2), "transits": transits,
-                               "depth_ppm": round(depth_ppm, 1), "rstar": rstar,
-                               "rp_earth": round(rp_earth, 2) if rp_earth else None,
-                               "kep1_label": label, "kep1_margin": margin, "submit_status": status, "mode": "hot_giant"})
+        log(f"[hg] TIC {tic} P={period:.4f} depth={depth_ppm:.0f}ppm MES={mes:.1f} Rp={rp_earth} R_E -> submit")
+        status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"],
+                                  cand["ccd"], period, mes, transits, seen, log_entries)
+        log_candidate(HG_LOG, {"tic": tic, "period": period, "mes": round(mes, 2),
+                               "transits": transits, "depth_ppm": round(depth_ppm, 1),
+                               "rstar": rstar, "rp_earth": round(rp_earth, 2) if rp_earth else None,
+                               "kep1_label": label, "kep1_margin": margin,
+                               "submit_status": status, "mode": "hot_giant"})
         if status in ("ok", "skip"):
             seen.add(tic_str)
         else:
-            add_to_pending(pending, tic_str, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, mes, transits)
+            add_to_pending(pending, tic_str, info["gaia"], cand["sector"],
+                           cand["cam"], cand["ccd"], period, mes, transits)
         return "hg_submit"
+
     if cand["hg_ok"] and label == 0:
         log(f"[hg-veto-kep1] TIC {tic} P={period:.4f} margin={margin}")
+
     if cand["es_ok"]:
         psf_ok = psf_ratio is not None and psf_ratio >= ES_PSF_RATIO_MIN
         oe_ok = oe_sigma is None or oe_sigma <= ES_ODD_EVEN_MAX_SIGMA
         if label == 1 and psf_ok and oe_ok:
-            log(f"[es] TIC {tic} P={period:.4f} Rp={rp_earth:.2f}R_E MES={mes:.1f} PSF={psf_ratio:.2f} → submit")
-            status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, mes, transits, seen, log_entries)
+            log(f"[es] TIC {tic} P={period:.4f} Rp={rp_earth:.2f}R_E MES={mes:.1f} "
+                f"PSF={psf_ratio:.2f} -> submit")
+            status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"],
+                                      cand["ccd"], period, mes, transits, seen, log_entries)
             log_candidate(EARTH_LOG, build_es_record(cand, "submitted_psf"))
             if status in ("ok", "skip"):
                 seen.add(tic_str)
             else:
-                add_to_pending(pending, tic_str, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, mes, transits)
+                add_to_pending(pending, tic_str, info["gaia"], cand["sector"],
+                               cand["cam"], cand["ccd"], period, mes, transits)
             return "es_submit"
         if label == 1 and oe_ok and not psf_ok:
             gaia = info["gaia"]
@@ -855,16 +878,21 @@ def apply_kep1(cand, out, seen, log_entries, pending):
             if other_files:
                 log(f"[es-ms] TIC {tic} trying multi-sector ({len(other_files) + 1} files)")
                 ms = multi_sector_bls([cand["dest"]] + other_files, min_transits=3)
-                if ms and ms["mes"] >= ES_MIN_MES and ms["transits"] >= ES_MIN_TRANSITS and abs(ms["period"] - period) / max(period, 1e-6) < 0.01:
-                    log(f"[es-ms] TIC {tic} confirmed ms_mes={ms['mes']:.1f} n_sec={ms['n_sectors']} → submit")
-                    status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, ms["mes"], ms["transits"], seen, log_entries)
+                if (ms and ms["mes"] >= ES_MIN_MES and ms["transits"] >= ES_MIN_TRANSITS
+                        and abs(ms["period"] - period) / max(period, 1e-6) < 0.01):
+                    log(f"[es-ms] TIC {tic} confirmed ms_mes={ms['mes']:.1f} n_sec={ms['n_sectors']} -> submit")
+                    status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"],
+                                              cand["ccd"], period, ms["mes"], ms["transits"],
+                                              seen, log_entries)
                     rec = build_es_record(cand, "submitted_ms")
-                    rec["ms_info"] = {"mes": round(ms["mes"], 2), "transits": ms["transits"], "n_sectors": ms["n_sectors"]}
+                    rec["ms_info"] = {"mes": round(ms["mes"], 2), "transits": ms["transits"],
+                                      "n_sectors": ms["n_sectors"]}
                     log_candidate(EARTH_LOG, rec)
                     if status in ("ok", "skip"):
                         seen.add(tic_str)
                     else:
-                        add_to_pending(pending, tic_str, info["gaia"], cand["sector"], cand["cam"], cand["ccd"], period, ms["mes"], ms["transits"])
+                        add_to_pending(pending, tic_str, info["gaia"], cand["sector"],
+                                       cand["cam"], cand["ccd"], period, ms["mes"], ms["transits"])
                     return "es_submit_ms"
         reasons = []
         if label != 1:
@@ -873,10 +901,12 @@ def apply_kep1(cand, out, seen, log_entries, pending):
             reasons.append("psf_fail")
         if not oe_ok:
             reasons.append(f"oe_{oe_sigma:.1f}")
-        log(f"[es-log] TIC {tic} P={period:.4f} Rp={rp_earth:.2f}R_E MES={mes:.1f} kep1={label}({margin}) reasons={reasons}")
+        log(f"[es-log] TIC {tic} P={period:.4f} Rp={rp_earth:.2f}R_E MES={mes:.1f} "
+            f"kep1={label}({margin}) reasons={reasons}")
         log_candidate(EARTH_LOG, build_es_record(cand, "logged_only", reasons))
         seen.add(tic_str)
         return "es_logged"
+
     seen.add(tic_str)
     return "skip"
 
@@ -896,12 +926,20 @@ def main():
     log(f"[init] mode={NEB_MODE} sky={len(sky_tics)} seen={len(seen)} bls={len(bls_cache)} "
         f"tglc={len(tglc_cache)} stars={len(star_cache)} pending={len(pending)}")
     if not sky_tics:
-        log("[warn] sky_tics empty — miners filter disabled")
+        log("[warn] sky_tics empty - miners filter disabled")
+
+    legacy = sum(1 for k, v in bls_cache.items()
+                 if isinstance(v, dict) and v.get("ok") and not v.get("mes_v2"))
+    if legacy > 0:
+        log(f"[legacy-bls] {legacy} entries without mes_v2 (old MES ~1.5x inflated); recomputing on access")
+
     prepopulate_star_cache(bls_cache, star_cache)
+
     if pending:
         log(f"[pending] checking {len(pending)} items")
         pending = process_pending(pending, seen, log_entries)
         save_seen(seen); write_json(LOG_PATH, log_entries); write_json(PENDING_PATH, pending)
+
     pending_tics = set(str(p.get("tic")) for p in pending)
     sectors = list(range(1, 56))[:MAX_SECTORS_PER_RUN]
     total_keys = 0
@@ -929,7 +967,8 @@ def main():
             info = parse_key(key)
             if not info["gaia"]:
                 continue
-            dest = os.path.join(TGLC_DIR, f"s{info['sector']:04d}", f"cam{info['cam']}-ccd{info['ccd']}", f"{info['gaia']}.fits")
+            dest = os.path.join(TGLC_DIR, f"s{info['sector']:04d}",
+                                f"cam{info['cam']}-ccd{info['ccd']}", f"{info['gaia']}.fits")
             if not os.path.exists(dest):
                 if download_fits(key, dest) is None:
                     continue
