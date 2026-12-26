@@ -16,6 +16,10 @@ Fixes:
     - odd-even sigma <= 2.5 required before submit
   Pending:
     - final disagree -> skip (was retrying and burning gas)
+  Star cache:
+    - do NOT cache None on network error (was poisoning star_cache permanently;
+      Rp=None caused local filter misses). None is cached only when MAST
+      actually answered "no star / no radius".
 """
 import os, re, sys, json, time, glob, math, subprocess
 import requests
@@ -183,21 +187,22 @@ def get_star_radius(tic, star_cache):
         v = star_cache[key]
         return v if v is not None and v > 0 else None
     if not HAVE_ASTROQUERY:
-        star_cache[key] = None
         return None
     try:
         res = Catalogs.query_criteria(catalog="Tic", ID=int(tic)).to_pandas()
         if len(res) == 0:
+            # definitive: TIC not in catalog
             star_cache[key] = None
             return None
         rad = res.iloc[0].get("rad", None)
         if rad is None or not np.isfinite(rad) or rad <= 0:
+            # definitive: in catalog, but no radius
             star_cache[key] = None
             return None
         star_cache[key] = float(rad)
         return float(rad)
     except Exception:
-        star_cache[key] = None
+        # network / MAST error: do NOT cache None, retry next time
         return None
 
 
@@ -238,7 +243,7 @@ def prepopulate_star_cache(bls_cache, star_cache):
         except Exception as e:
             error_streak += 1
             log(f"[star-prepopulate] TIC {tic} error (streak={error_streak}): {e}")
-            star_cache[tic] = None
+            # do NOT cache None on network error — retry next run
             if error_streak >= 10:
                 log("[star-prepopulate] too many errors, sleeping 30s")
                 time.sleep(30)
