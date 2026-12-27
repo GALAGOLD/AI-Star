@@ -17,9 +17,13 @@ Fixes:
   Pending:
     - final disagree -> skip (was retrying and burning gas)
   Star cache:
-    - do NOT cache None on network error (was poisoning star_cache permanently;
-      Rp=None caused local filter misses). None is cached only when MAST
-      actually answered "no star / no radius".
+    - do NOT cache None on network error; None only when MAST definitively
+      answered "no star / no radius".
+    - safe type check against corrupt (dict/bool) entries.
+  Filter toggles:
+    - all filters can be disabled via env vars set in run_neb_model.bat
+    - NEB_MODE now actually gates HG vs ES candidates
+    - ES KEP1 gate is togglable (ES_ENABLE_KEP1_CHECK)
 """
 import os, re, sys, json, time, glob, math, subprocess
 import requests
@@ -67,9 +71,9 @@ HG_DEPTH_MAX_PPM = float(os.environ.get("HG_DEPTH_MAX_PPM", "100000"))
 HG_PERIOD_MIN_D = float(os.environ.get("HG_PERIOD_MIN_D", "0.7"))
 HG_PERIOD_MAX_D = float(os.environ.get("HG_PERIOD_MAX_D", "15.0"))
 
-# HG hard filters (mirror validator 0.9)
 HG_MAX_DEPTH_PPM = float(os.environ.get("HG_MAX_DEPTH_PPM", "50000"))
 HG_MAX_RP_RE = float(os.environ.get("HG_MAX_RP_RE", "15.0"))
+HG_UNKNOWN_RP_MAX_DEPTH_PPM = float(os.environ.get("HG_UNKNOWN_RP_MAX_DEPTH_PPM", "30000"))
 HG_WUMA_PERIOD_MAX_D = float(os.environ.get("HG_WUMA_PERIOD_MAX_D", "1.2"))
 HG_WUMA_MIN_DEPTH_PPM = float(os.environ.get("HG_WUMA_MIN_DEPTH_PPM", "10000"))
 HG_PSF_RATIO_MIN = float(os.environ.get("HG_PSF_RATIO_MIN", "0.5"))
@@ -77,6 +81,15 @@ HG_ODD_EVEN_MAX_SIGMA = float(os.environ.get("HG_ODD_EVEN_MAX_SIGMA", "2.5"))
 HG_MS_DEPTH_TOL = float(os.environ.get("HG_MS_DEPTH_TOL", "2.0"))
 HG_MS_PSF_MIN = float(os.environ.get("HG_MS_PSF_MIN", "0.3"))
 HG_MS_PERIOD_TOL = float(os.environ.get("HG_MS_PERIOD_TOL", "0.05"))
+
+# ---- Filter toggles ----
+HG_ENABLE_HARD_FILTERS = os.environ.get("HG_ENABLE_HARD_FILTERS", "1") == "1"
+HG_ENABLE_DEPTH_CAP = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_DEPTH_CAP", "1") == "1"
+HG_ENABLE_RP_CAP = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_RP_CAP", "1") == "1"
+HG_ENABLE_WUMA_CHECK = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_WUMA_CHECK", "1") == "1"
+HG_ENABLE_PSF_CHECK = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_PSF_CHECK", "1") == "1"
+HG_ENABLE_ODD_EVEN_CHECK = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_ODD_EVEN_CHECK", "1") == "1"
+HG_ENABLE_MULTI_SECTOR = HG_ENABLE_HARD_FILTERS and os.environ.get("HG_ENABLE_MULTI_SECTOR", "1") == "1"
 
 ES_MIN_MES = float(os.environ.get("ES_MIN_MES", "7.1"))
 ES_MIN_TRANSITS = int(os.environ.get("ES_MIN_TRANSITS", "3"))
@@ -88,6 +101,11 @@ ES_RSTAR_MAX_RSUN = float(os.environ.get("ES_RSTAR_MAX_RSUN", "0.9"))
 ES_PSF_RATIO_MIN = float(os.environ.get("ES_PSF_RATIO_MIN", "0.5"))
 ES_ODD_EVEN_MAX_SIGMA = float(os.environ.get("ES_ODD_EVEN_MAX_SIGMA", "2.5"))
 ES_DEPTH_HARD_MAX_PPM = float(os.environ.get("ES_DEPTH_HARD_MAX_PPM", "50000"))
+
+ES_ENABLE_STRICT_FILTERS = os.environ.get("ES_ENABLE_STRICT_FILTERS", "1") == "1"
+ES_ENABLE_PSF_CHECK = ES_ENABLE_STRICT_FILTERS and os.environ.get("ES_ENABLE_PSF_CHECK", "1") == "1"
+ES_ENABLE_ODD_EVEN_CHECK = ES_ENABLE_STRICT_FILTERS and os.environ.get("ES_ENABLE_ODD_EVEN_CHECK", "1") == "1"
+ES_ENABLE_KEP1_CHECK = ES_ENABLE_STRICT_FILTERS and os.environ.get("ES_ENABLE_KEP1_CHECK", "1") == "1"
 
 MAX_FILES_PER_SECTOR = int(os.environ.get("MAX_FILES_PER_SECTOR", "50"))
 MAX_SECTORS_PER_RUN = int(os.environ.get("MAX_SECTORS_PER_RUN", "55"))
@@ -185,24 +203,23 @@ def get_star_radius(tic, star_cache):
     key = str(tic)
     if key in star_cache:
         v = star_cache[key]
-        return v if v is not None and v > 0 else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+        return None
     if not HAVE_ASTROQUERY:
         return None
     try:
         res = Catalogs.query_criteria(catalog="Tic", ID=int(tic)).to_pandas()
         if len(res) == 0:
-            # definitive: TIC not in catalog
             star_cache[key] = None
             return None
         rad = res.iloc[0].get("rad", None)
         if rad is None or not np.isfinite(rad) or rad <= 0:
-            # definitive: in catalog, but no radius
             star_cache[key] = None
             return None
         star_cache[key] = float(rad)
         return float(rad)
     except Exception:
-        # network / MAST error: do NOT cache None, retry next time
         return None
 
 
@@ -243,7 +260,6 @@ def prepopulate_star_cache(bls_cache, star_cache):
         except Exception as e:
             error_streak += 1
             log(f"[star-prepopulate] TIC {tic} error (streak={error_streak}): {e}")
-            # do NOT cache None on network error — retry next run
             if error_streak >= 10:
                 log("[star-prepopulate] too many errors, sleeping 30s")
                 time.sleep(30)
@@ -401,8 +417,6 @@ def multi_sector_bls(paths, min_transits=3):
 
 
 def multi_sector_consistency(gaia, target_period, target_depth, target_dest):
-    """Mirror validator 0.9: dip must repeat in another sector with consistent
-    period + depth AND non-zero PSF depth (validator: 'in both fluxes')."""
     other_files = [f for f in glob.glob(os.path.join(TGLC_DIR, "s*", "cam*-ccd*", f"{gaia}.fits"))
                    if os.path.abspath(f) != os.path.abspath(target_dest)]
     if not other_files:
@@ -674,9 +688,7 @@ def submit_candidate(tic, gaia, sector, cam, ccd, period, mes, transits, seen, l
         if verdict == "agree":
             return "ok"
         if verdict == "disagree":
-            # final verdict — no point retrying (was burning gas)
             return "skip"
-        # transient / unknown — retry is meaningful
         return "retry"
     except Exception as e:
         log(f"[submit] exception TIC {tic}: {e}")
@@ -837,29 +849,36 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
              and transits >= HG_MIN_TRANSITS and HG_DEPTH_MIN_PPM <= depth_ppm <= HG_DEPTH_MAX_PPM)
     es_basic_ok = (depth_ppm <= ES_DEPTH_HARD_MAX_PPM and ES_PERIOD_MIN_D <= period <= ES_PERIOD_MAX_D
                    and mes >= ES_MIN_MES and transits >= ES_MIN_TRANSITS)
+
+    # ---- NEB_MODE actually gates HG vs ES ----
+    if NEB_MODE == "earth":
+        hg_ok = False
+    elif NEB_MODE == "hot_giant":
+        es_basic_ok = False
+
     if not hg_ok and not es_basic_ok:
         seen.add(tic_str)
         return None
 
-    # rstar is needed for HG too now (companion size check)
     rstar = None; rp_earth = None
     if es_basic_ok or hg_ok:
         rstar = get_star_radius(tic, star_cache)
         if rstar is not None and depth > 0:
             rp_earth = rstar * math.sqrt(depth) * RSUN_OVER_REARTH
 
-    # ---- HG hard filters (mirror validator 0.9) ----
+    # ---- HG hard filters (togglable) ----
     if hg_ok:
-        if depth_ppm > HG_MAX_DEPTH_PPM:
+        if HG_ENABLE_DEPTH_CAP and depth_ppm > HG_MAX_DEPTH_PPM:
             seen.add(tic_str); return None
-        if period < HG_WUMA_PERIOD_MAX_D and depth_ppm > HG_WUMA_MIN_DEPTH_PPM:
+        if HG_ENABLE_WUMA_CHECK and period < HG_WUMA_PERIOD_MAX_D and depth_ppm > HG_WUMA_MIN_DEPTH_PPM:
             seen.add(tic_str); return None
-        if rstar is not None and depth > 0:
-            if rp_earth > HG_MAX_RP_RE:
-                seen.add(tic_str); return None
-        else:
-            if depth_ppm > 30000:
-                seen.add(tic_str); return None
+        if HG_ENABLE_RP_CAP:
+            if rstar is not None and depth > 0:
+                if rp_earth > HG_MAX_RP_RE:
+                    seen.add(tic_str); return None
+            else:
+                if depth_ppm > HG_UNKNOWN_RP_MAX_DEPTH_PPM:
+                    seen.add(tic_str); return None
 
     es_ok = (es_basic_ok and rstar is not None and rstar <= ES_RSTAR_MAX_RSUN
              and rp_earth is not None and ES_RP_MIN_RE <= rp_earth <= ES_RP_MAX_RE)
@@ -876,7 +895,6 @@ def analyze_tic(dest, info, seen, sky_tics, bls_cache, star_cache, tglc_cache):
 
     vec = build_784(time_arr, y, period, duration, mad)
     psf_ratio = None; oe_sigma = None
-    # compute for HG too (was ES-only before)
     if es_ok or hg_ok:
         psf_ratio = psf_depth_ratio(t, f_aper, f_psf, period, duration)
         oe_sigma = odd_even_sigma(time_arr, y, period, duration)
@@ -916,11 +934,11 @@ def apply_kep1(cand, out, seen, log_entries, pending):
     depth = cand["depth"]
 
     if cand["hg_ok"] and label == 1:
-        psf_ok = psf_ratio is not None and psf_ratio >= HG_PSF_RATIO_MIN
-        oe_ok = oe_sigma is None or oe_sigma <= HG_ODD_EVEN_MAX_SIGMA
+        psf_ok = (not HG_ENABLE_PSF_CHECK) or (psf_ratio is not None and psf_ratio >= HG_PSF_RATIO_MIN)
+        oe_ok = (not HG_ENABLE_ODD_EVEN_CHECK) or (oe_sigma is None or oe_sigma <= HG_ODD_EVEN_MAX_SIGMA)
         ms_confirmed = False
 
-        if not psf_ok:
+        if not psf_ok and HG_ENABLE_MULTI_SECTOR:
             ms = multi_sector_consistency(info["gaia"], period, depth, cand["dest"])
             if ms["ok"]:
                 log(f"[hg-ms] TIC {tic} multi-sector consistent "
@@ -958,11 +976,12 @@ def apply_kep1(cand, out, seen, log_entries, pending):
         log(f"[hg-veto-kep1] TIC {tic} P={period:.4f} margin={margin}")
 
     if cand["es_ok"]:
-        psf_ok = psf_ratio is not None and psf_ratio >= ES_PSF_RATIO_MIN
-        oe_ok = oe_sigma is None or oe_sigma <= ES_ODD_EVEN_MAX_SIGMA
-        if label == 1 and psf_ok and oe_ok:
+        kep1_ok = (not ES_ENABLE_KEP1_CHECK) or (label == 1)
+        psf_ok = (not ES_ENABLE_PSF_CHECK) or (psf_ratio is not None and psf_ratio >= ES_PSF_RATIO_MIN)
+        oe_ok = (not ES_ENABLE_ODD_EVEN_CHECK) or (oe_sigma is None or oe_sigma <= ES_ODD_EVEN_MAX_SIGMA)
+        if kep1_ok and psf_ok and oe_ok:
             log(f"[es] TIC {tic} P={period:.4f} Rp={rp_earth:.2f}R_E MES={mes:.1f} "
-                f"PSF={psf_ratio:.2f} -> submit")
+                f"PSF={psf_ratio} kep1={label}({margin}) -> submit")
             status = submit_candidate(tic, info["gaia"], cand["sector"], cand["cam"],
                                       cand["ccd"], period, mes, transits, seen, log_entries)
             log_candidate(EARTH_LOG, build_es_record(cand, "submitted_psf"))
@@ -972,7 +991,7 @@ def apply_kep1(cand, out, seen, log_entries, pending):
                 add_to_pending(pending, tic_str, info["gaia"], cand["sector"],
                                cand["cam"], cand["ccd"], period, mes, transits)
             return "es_submit"
-        if label == 1 and oe_ok and not psf_ok:
+        if kep1_ok and oe_ok and not psf_ok:
             gaia = info["gaia"]
             other_files = [f for f in glob.glob(os.path.join(TGLC_DIR, "s*", "cam*-ccd*", f"{gaia}.fits"))
                            if os.path.abspath(f) != os.path.abspath(cand["dest"])]
@@ -996,7 +1015,7 @@ def apply_kep1(cand, out, seen, log_entries, pending):
                                        cand["cam"], cand["ccd"], period, ms["mes"], ms["transits"])
                     return "es_submit_ms"
         reasons = []
-        if label != 1:
+        if not kep1_ok:
             reasons.append("kep1_0")
         if not psf_ok:
             reasons.append("psf_fail")
@@ -1026,6 +1045,10 @@ def main():
     pending = read_json(PENDING_PATH, []) or []
     log(f"[init] mode={NEB_MODE} sky={len(sky_tics)} seen={len(seen)} bls={len(bls_cache)} "
         f"tglc={len(tglc_cache)} stars={len(star_cache)} pending={len(pending)}")
+    log(f"[filters] HG_hard={HG_ENABLE_HARD_FILTERS} depth={HG_ENABLE_DEPTH_CAP} rp={HG_ENABLE_RP_CAP} "
+        f"wuma={HG_ENABLE_WUMA_CHECK} psf={HG_ENABLE_PSF_CHECK} oe={HG_ENABLE_ODD_EVEN_CHECK} "
+        f"ms={HG_ENABLE_MULTI_SECTOR} | ES_strict={ES_ENABLE_STRICT_FILTERS} "
+        f"es_kep1={ES_ENABLE_KEP1_CHECK} es_psf={ES_ENABLE_PSF_CHECK} es_oe={ES_ENABLE_ODD_EVEN_CHECK}")
     if not sky_tics:
         log("[warn] sky_tics empty - miners filter disabled")
 

@@ -1,5 +1,6 @@
 // Forward pass of the KEP1 network of the NEB chain (spec/nebhash-v2.md, sections 3.1 and 4.1), integer only.
 // Input: 784 values in 0..7 (global view 583, then local view 201). Output: 0 or 1.
+// CommonJS build so neb_runner.js can require() it on Node 18+ without package.json.
 
 const KEP1 = [
   { conv: true, cin: 1, cout: 8, k: 5, pad: 2, pool: 4, s: 2, n: 583, off: 0, src: [], w: 0 },
@@ -10,7 +11,7 @@ const KEP1 = [
   { conv: false, cin: 32, cout: 2, s: 4, src: [4], w: 25936 },
 ];
 
-export function unpackWeights(packed) {
+function unpackWeights(packed) {
   const w = new Int8Array(packed.length * 2);
   for (let j = 0; j < packed.length; j++) {
     const lo = packed[j] & 15, hi = packed[j] >> 4;
@@ -23,7 +24,7 @@ export function unpackWeights(packed) {
 const rshift = (x, n) => (n === 0 ? x : (x + (1 << (n - 1))) >> n);
 const clip = (v) => (v < -8 ? -8 : v > 7 ? 7 : v);
 
-export function predict(w, x) {
+function predict(w, x) {
   const outs = [];
   let lastIn = null;
   for (let i = 0; i < KEP1.length; i++) {
@@ -78,7 +79,7 @@ export function predict(w, x) {
   return { label: sums[1] > sums[0] ? 1 : 0, sums };
 }
 
-export function readDataset(bytes) {
+function readDataset(bytes) {
   const head = String.fromCharCode(...bytes.slice(0, 4));
   if (head !== "NMD1") throw new Error("not an NMD1 dataset");
   const n = bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24);
@@ -89,3 +90,5 @@ export function readDataset(bytes) {
   }
   return rows;
 }
+
+module.exports = { unpackWeights, predict, readDataset };
